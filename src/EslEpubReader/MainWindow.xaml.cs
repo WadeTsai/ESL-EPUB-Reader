@@ -13,7 +13,14 @@
 //       3. Bing Translator                   (online, whole-selection MT —
 //                                             also handles full SENTENCES)
 //   * applies the reader's typography choices (text zoom, font family,
-//     line spacing) to every chapter via injected CSS.
+//     line spacing) to every chapter via injected CSS,
+//   * reads selections aloud (Google Translate voice, Windows voice as the
+//     offline fallback) and sends words to Anki as cloze cards ("+ Anki",
+//     via the AnkiConnect add-on — the sentence around the selection is
+//     captured by the injected script for the card's context).
+//
+// Bing requests travel through a second, hidden WebView2 (BingWebView, see
+// BingWebViewTransport.cs) because Bing rejects plain HTTP clients.
 //
 // THE SELECTION → LOOKUP DATA FLOW (the app's must-have feature):
 //
@@ -48,6 +55,7 @@ using Windows.Media.Playback;
 using Windows.Media.SpeechSynthesis;
 using Windows.Storage;
 using Windows.Storage.Pickers;
+using Windows.Storage.Streams;
 
 namespace EslEpubReader;
 
@@ -86,17 +94,29 @@ public sealed partial class MainWindow : Window
     private readonly BingDictionaryService _bingDict = new();
     private readonly BingTranslateService _translator = new();
 
+    /// <summary>Google Translate's English voice (MP3) for read-aloud; the
+    /// Windows built-in voice below is the offline fallback.</summary>
+    private readonly GoogleTtsService _googleTts = new();
+
+    /// <summary>"+ Anki": sends looked-up words to Anki via AnkiConnect.</summary>
+    private readonly AnkiConnectService _anki = new();
+
+    /// <summary>Carries every Bing request through the hidden BingWebView
+    /// (Bing rejects plain HTTP clients — see BingWebViewTransport).</summary>
+    private readonly BingWebViewTransport _bingTransport;
+
     /// <summary>Persists the reading session (last book / chapter / scroll
     /// position) across app launches — see Services/SettingsService.cs.</summary>
     private readonly SettingsService _settings = new();
 
     // --------------------------------------------------- text-to-speech
-    // Windows BUILT-IN speech synthesis (Windows.Media.SpeechSynthesis) —
-    // no cloud service, no extra package: the same voices as Windows
-    // Narrator / Settings > Time & language > Speech.
+    // PRIMARY voice: Google Translate's natural English voice, fetched as an
+    // MP3 clip by GoogleTtsService (same voice on every machine).
+    // FALLBACK (offline / blocked): Windows BUILT-IN speech synthesis
+    // (Windows.Media.SpeechSynthesis) — the same voices as Windows Narrator.
     //
     //   SpeechSynthesizer  : turns text into an in-memory audio stream.
-    //   MediaPlayer        : plays that stream through the default speakers.
+    //   MediaPlayer        : plays either audio stream through the speakers.
     //
     // Both objects are created once and reused; assigning a new Source to
     // the MediaPlayer automatically stops whatever was still playing, which
@@ -109,6 +129,10 @@ public sealed partial class MainWindow : Window
 
     /// <summary>Plays the synthesized audio stream.</summary>
     private readonly MediaPlayer _mediaPlayer = new();
+
+    /// <summary>Cancels a still-downloading utterance when a newer one starts
+    /// (or read-aloud is switched off), so clips never play out of order.</summary>
+    private CancellationTokenSource? _ttsCts;
 
     // ---------------------------------------------------------------- state
 
@@ -180,6 +204,14 @@ public sealed partial class MainWindow : Window
     /// lookup of the session.</summary>
     private string _lastLookedUpTerm = "";
 
+    // The last lookup, kept for the "+ Anki" card: the sentence the word was
+    // selected in, and the three answers (null until they arrive). The Anki
+    // button unlocks once all of them are in.
+    private string _lastContext = "";
+    private EnglishLookupResult? _lastEnglish;
+    private ChineseLookupResult? _lastChinese;
+    private TranslationResult? _lastTranslation;
+
     // ---------------------------------------------------------- construction
 
     public MainWindow()
@@ -217,6 +249,8 @@ public sealed partial class MainWindow : Window
         // Restore the persisted session data (last book/chapter/position/
         // theme) BEFORE anything else can query it.
         _settings.Load();
+        _anki.Configure(_settings.Current);
+        _bingTransport = new BingWebViewTransport(BingWebView);
 
         // Apply the remembered theme (or follow the Windows setting when the
         // user never toggled). Must run after InitializeComponent so the
@@ -257,6 +291,7 @@ public sealed partial class MainWindow : Window
         {
             SaveReadingPosition();
             EpubParserService.TryCleanupExtractedFolder(_book?.ExtractedFolder);
+            _ttsCts?.Cancel();
             _mediaPlayer.Dispose();
             _speech.Dispose();
         };
@@ -275,6 +310,13 @@ public sealed partial class MainWindow : Window
     private async Task InitializeAsync()
     {
         await InitializeWebViewAsync();     // must be ready before a book opens
+
+        // Start loading the hidden Bing Translator page in the background
+        // (after the reader engine, so the two don't race to create the
+        // shared WebView2 environment). It installs itself as the Bing
+        // transport synchronously, so even an immediate lookup waits for
+        // the page instead of hitting Bing's bot check.
+        _ = _bingTransport.StartAsync();
 
         // A book the user explicitly launched us with (double-clicked .epub,
         // file activation from the Store package) beats session restore.
@@ -466,7 +508,7 @@ public sealed partial class MainWindow : Window
         DictSectionHeader.Text = $"Bing Dict ({language.ShortName})";
 
         if (_lastLookedUpTerm.Length > 0)
-            _ = LookupAllSourcesAsync(_lastLookedUpTerm, speakAloud: false);
+            _ = LookupAllSourcesAsync(_lastLookedUpTerm, _lastContext, speakAloud: false);
     }
 
     // ======================================================== day/night theme
@@ -584,24 +626,50 @@ public sealed partial class MainWindow : Window
     }
 
     /// <summary>
-    /// Speak the given text through the default audio output using the
-    /// Windows built-in voice chosen in InitializeSpeech. Called by the
-    /// lookup pipeline when the "Read aloud" toolbar toggle is ON.
-    /// Assigning a new Source interrupts any previous playback, so rapid
-    /// consecutive selections never overlap audibly.
+    /// Speak the given text through the default audio output: Google
+    /// Translate's English voice (fetched as MP3) when it can be reached,
+    /// otherwise the Windows built-in voice chosen in InitializeSpeech.
+    /// Called by the lookup pipeline when the "Read aloud" toolbar toggle is
+    /// ON, and by the panel's speak button. A newer utterance cancels a
+    /// still-downloading older one, and assigning a new Source interrupts
+    /// any previous playback, so rapid selections never overlap audibly.
     /// </summary>
     private async Task SpeakSelectionAsync(string text)
     {
+        _ttsCts?.Cancel();
+        _ttsCts?.Dispose();
+        _ttsCts = new CancellationTokenSource();
+        CancellationToken ct = _ttsCts.Token;
         try
         {
-            // Synthesize to an in-memory WAV-like stream…
-            SpeechSynthesisStream stream = await _speech.SynthesizeTextToStreamAsync(text);
+            IRandomAccessStream stream;
+            string contentType;
+            try
+            {
+                byte[] mp3 = await _googleTts.SynthesizeAsync(text, ct);
+                stream = new MemoryStream(mp3, writable: false).AsRandomAccessStream();
+                contentType = "audio/mpeg";
+            }
+            catch (Exception) when (!ct.IsCancellationRequested)
+            {
+                // Google Translate unreachable (offline, blocked network):
+                // synthesize locally with the Windows voice instead.
+                SpeechSynthesisStream local = await _speech.SynthesizeTextToStreamAsync(text);
+                stream = local;
+                contentType = local.ContentType;
+            }
 
-            // …and hand it to the media player. CreateFromStream needs the
-            // stream's MIME type, which the synthesizer provides.
-            _mediaPlayer.Source = MediaSource.CreateFromStream(stream, stream.ContentType);
+            // Superseded while fetching/synthesizing — stay silent.
+            if (ct.IsCancellationRequested) return;
+
+            // CreateFromStream needs the stream's MIME type. The previous
+            // source is released explicitly once replaced.
+            var previous = _mediaPlayer.Source as MediaSource;
+            _mediaPlayer.Source = MediaSource.CreateFromStream(stream, contentType);
+            previous?.Dispose();
             _mediaPlayer.Play();
         }
+        catch (OperationCanceledException) { /* replaced by a newer utterance */ }
         catch (Exception ex)
         {
             // e.g. audio device unavailable. Never crash a lookup over sound.
@@ -640,7 +708,10 @@ public sealed partial class MainWindow : Window
             ReadAloudIcon.Glyph = enabled ? "" : "";   // speaker / muted glyphs
 
         if (!enabled)
+        {
+            _ttsCts?.Cancel();      // drop a clip that is still downloading
             _mediaPlayer.Pause();   // cut off any in-progress speech now
+        }
     }
 
     // ============================================================ WebView2
@@ -707,6 +778,37 @@ public sealed partial class MainWindow : Window
             // ---------- 1. selection watching ----------
             let lastSent = "";
 
+            // The SENTENCE the selection sits in — the context of the Anki
+            // cloze card. Takes the text of the nearest block element,
+            // finds the selection in it, and widens to the surrounding
+            // sentence punctuation (.!? followed by a space, closing quotes
+            // and brackets included). "" when it cannot be determined or is
+            // implausibly long. Same algorithm as the MAUI edition.
+            const closers = "”’\"')]";
+            function sentenceAround(sel, s) {
+                try {
+                    if (!sel || !sel.rangeCount) return "";
+                    let n = sel.getRangeAt(0).commonAncestorContainer;
+                    if (n.nodeType !== 1) n = n.parentNode;
+                    const b = n && n.closest
+                        ? n.closest("p,li,blockquote,dd,dt,td,th,h1,h2,h3,h4,h5,h6,figcaption,div,section,article,body")
+                        : n;
+                    const t = String(((b || n) && (b || n).textContent) || "").replace(/[\s ]+/g, " ").trim();
+                    s = s.replace(/[\s ]+/g, " ").replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, "");
+                    if (!t || !s) return "";
+                    const i = t.indexOf(s);
+                    if (i < 0) return t.length <= 400 ? t : "";
+                    let a = i, z = i + s.length;
+                    while (a > 0 && !(/[.!?]/.test(t.charAt(a - 1)) && t.charAt(a) === " ")) a--;
+                    while (z < t.length && !(/[.!?]/.test(t.charAt(z)) &&
+                           (z + 1 >= t.length || t.charAt(z + 1) === " " || closers.indexOf(t.charAt(z + 1)) >= 0))) z++;
+                    z = Math.min(t.length, z + 1);
+                    while (z < t.length && closers.indexOf(t.charAt(z)) >= 0) z++;
+                    const c = t.slice(a, z).trim();
+                    return c.length <= 600 ? c : "";
+                } catch (e) { return ""; }
+            }
+
             function reportSelection() {
                 const sel = window.getSelection();
                 const text = sel ? sel.toString().trim() : "";
@@ -718,10 +820,11 @@ public sealed partial class MainWindow : Window
                 if (text === lastSent) return;    // same selection as before
                 lastSent = text;
 
-                // Hand the selection to the C# host. postMessage delivers a
-                // JSON string to CoreWebView2.WebMessageReceived.
-                window.chrome.webview.postMessage(
-                    JSON.stringify({ type: "selection", text: text }));
+                // Hand the selection (plus its sentence) to the C# host.
+                // postMessage delivers a JSON string to
+                // CoreWebView2.WebMessageReceived.
+                window.chrome.webview.postMessage(JSON.stringify(
+                    { type: "selection", text: text, context: sentenceAround(sel, text) }));
             }
 
             // Defer with setTimeout so the selection object is final.
@@ -981,9 +1084,15 @@ public sealed partial class MainWindow : Window
                     string term = NormalizeSelection(raw);
                     if (term.Length == 0) return;   // nothing lookup-worthy
 
+                    // The sentence around the selection (for the Anki card);
+                    // older/odd pages may not send one.
+                    string context = doc.RootElement.TryGetProperty("context", out JsonElement ctx) &&
+                                     ctx.ValueKind == JsonValueKind.String
+                                     ? ctx.GetString() ?? "" : "";
+
                     // Fire and forget: the method manages its own cancellation
                     // and reports all outcomes via the UI, never exceptions.
-                    _ = LookupAllSourcesAsync(term);
+                    _ = LookupAllSourcesAsync(term, context);
                     break;
                 }
                 case "scroll":
@@ -1056,10 +1165,12 @@ public sealed partial class MainWindow : Window
     /// never appear out of order.
     /// </summary>
     /// <param name="term">The normalized selection to look up.</param>
+    /// <param name="context">The sentence the selection was made in ("" when
+    /// unknown) — kept for the "+ Anki" cloze card.</param>
     /// <param name="speakAloud">False when the lookup is a REFRESH of the
     /// term already on display (e.g. after changing the translation
     /// language) — refreshes should not re-read the text aloud.</param>
-    private async Task LookupAllSourcesAsync(string term, bool speakAloud = true)
+    private async Task LookupAllSourcesAsync(string term, string context, bool speakAloud = true)
     {
         // Cancel the previous lookup (if still running) and start a new scope.
         _lookupCts?.Cancel();
@@ -1077,6 +1188,13 @@ public sealed partial class MainWindow : Window
         // from the first lookup on there is always something to pronounce.
         _lastLookedUpTerm = term;
         SpeakTermButton.IsEnabled = true;
+
+        // Reset the Anki card data; the button unlocks when all answers are in.
+        _lastContext = context;
+        _lastEnglish = null;
+        _lastChinese = null;
+        _lastTranslation = null;
+        AnkiButton.IsEnabled = false;
 
         // Read the selection aloud when the toolbar toggle is ON (and this
         // is a genuinely new selection, not a language-switch refresh).
@@ -1120,14 +1238,94 @@ public sealed partial class MainWindow : Window
             // results silently — the newer call owns the panel now.
             if (ct.IsCancellationRequested) return;
 
-            if (englishTask is not null) RenderEnglishResult(englishTask.Result);
-            if (chineseTask is not null) RenderChineseResult(chineseTask.Result);
-            RenderTranslationResult(translateTask.Result);
+            if (englishTask is not null) RenderEnglishResult(_lastEnglish = englishTask.Result);
+            if (chineseTask is not null) RenderChineseResult(_lastChinese = chineseTask.Result);
+            RenderTranslationResult(_lastTranslation = translateTask.Result);
+            AnkiButton.IsEnabled = true;
         }
         catch (OperationCanceledException)
         {
             // Expected when the user selected something newer — no UI change.
         }
+    }
+
+    // ================================================================= Anki
+
+    /// <summary>"+ Anki": send the current word — its three lookups, the
+    /// sentence it was selected in, where in the book it is, and its
+    /// pronunciation clip — to Anki through AnkiConnect.</summary>
+    private async void AnkiButton_Click(object sender, RoutedEventArgs e)
+    {
+        string term = _lastLookedUpTerm;
+        if (term.Length == 0 || _lastTranslation is null) return;
+
+        AnkiButton.IsEnabled = false;
+        StatusText.Text = $"Adding “{term}” to Anki…";
+        try
+        {
+            byte[]? audio = null;
+            try { audio = await _googleTts.SynthesizeAsync(term, CancellationToken.None); }
+            catch { /* no clip (offline) — the card still goes in */ }
+
+            AnkiAddResult result = await _anki.AddAsync(BuildAnkiCard(term, audio), CancellationToken.None);
+            StatusText.Text = result.AlreadyExisted
+                ? $"“{term}” is already in the Anki deck “{_anki.DeckName}”."
+                : $"Added “{term}” to the Anki deck “{_anki.DeckName}”.";
+        }
+        catch (AnkiConnectException ex)
+        {
+            StatusText.Text = $"Anki: {ex.Message}";
+        }
+        catch (Exception ex)
+        {
+            StatusText.Text = $"Could not add to Anki: {ex.Message}";
+        }
+        finally
+        {
+            // A newer lookup may have started meanwhile; it owns the button then.
+            AnkiButton.IsEnabled = _lastTranslation is not null;
+        }
+    }
+
+    /// <summary>Everything the panel currently shows, as an Anki card.</summary>
+    private AnkiCard BuildAnkiCard(string term, byte[]? audio)
+    {
+        string title = _book is null ? ""
+            : ChapterList.SelectedItem is EpubChapter chapter ? $"{_book.Title} — {chapter.Title}"
+            : _book.Title;
+        string url = "";
+        try
+        {
+            if (_settings.Current.LastBookPath.Length > 0)
+                url = new Uri(_settings.Current.LastBookPath).AbsoluteUri;
+        }
+        catch (UriFormatException) { /* odd path — no link on the card */ }
+
+        return new AnkiCard
+        {
+            Text = term,
+            Phonetic = _lastEnglish?.Phonetic ?? "",
+            Context = _lastContext,
+            Translation = _lastTranslation?.TranslatedText ?? "",
+            TargetLanguage = (LanguageCombo.SelectedItem as TranslationLanguage)?.ShortName ?? "",
+            Senses = _lastEnglish?.Senses ?? [],
+            Entries = _lastChinese?.Entries ?? [],
+            Title = title,
+            Url = url,
+            AudioMp3 = audio,
+        };
+    }
+
+    /// <summary>Gear next to "+ Anki": edit the AnkiConnect settings.</summary>
+    private async void AnkiSettingsButton_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new AnkiSettingsDialog(_settings, _anki)
+        {
+            XamlRoot = RootGrid.XamlRoot,          // required for desktop WinUI dialogs
+            RequestedTheme = RootGrid.ActualTheme, // follow the day/night toggle
+        };
+        try { await dialog.ShowAsync(); }
+        catch (Exception ex) { StatusText.Text = $"Could not open the Anki settings: {ex.Message}"; }
     }
 
     /// <summary>Paint the English–English half of the panel.</summary>

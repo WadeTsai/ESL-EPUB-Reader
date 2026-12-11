@@ -68,8 +68,9 @@ In Partner Center → your app → **Start your submission**:
 > word, phrase, or whole sentence while reading and instantly see an
 > English–English dictionary entry, a bilingual dictionary entry, and a
 > full translation — into Traditional Chinese by default, or any of 130+
-> languages. The built-in Windows voice reads selections aloud so you hear
-> the pronunciation as you learn. Day/night themes, single or dual-page
+> languages. Selections are read aloud in a natural English voice so you
+> hear the pronunciation as you learn, and one click sends a word — with
+> the sentence you found it in — to Anki as a flashcard. Day/night themes, single or dual-page
 > layouts, adjustable fonts and line spacing, and automatic resume make
 > long reading sessions comfortable. Supports ePub 2 and ePub 3.
 
@@ -83,7 +84,14 @@ In Partner Center → your app → **Start your submission**:
   rate-limit, the features degrade gracefully with in-app error messages.
   For a long-term Store product, consider swapping in the official Azure
   Translator API (`BingTranslateService.cs` / `BingDictionaryService.cs`
-  are the drop-in points).
+  are the drop-in points). Bing requests are sent from a hidden
+  bing.com/translator page (`BingWebViewTransport.cs`), because Bing
+  rejects them from plain HTTP clients.
+- **Read-aloud** uses Google Translate's text-to-speech endpoint (also
+  unofficial); when it fails the offline Windows voice is used instead.
+- **Anki**: the "+ Anki" button talks to AnkiConnect on `127.0.0.1`. This
+  works for the packaged build because the app runs full-trust
+  (`runFullTrust`), which is exempt from the AppContainer loopback block.
 - **x64 only vs. bundle**: the command above builds x64. To also cover
   Windows-on-ARM, run it again with `-p:Platform=ARM64` and upload both
   packages to the same submission.

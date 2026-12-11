@@ -32,7 +32,7 @@
   <Identity
     Name="PLACEHOLDER.FROM.PARTNER.CENTER"
     Publisher="CN=PLACEHOLDER-FROM-PARTNER-CENTER"
-    Version="1.1.0.0" />
+    Version="1.2.0.0" />
 
   <Properties>
     <DisplayName>ESL EPUB Reader</DisplayName>

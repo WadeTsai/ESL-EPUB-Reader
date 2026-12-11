@@ -362,9 +362,11 @@
                              A Grid (not a horizontal StackPanel) lets the term
                              wrap over several lines while the button stays
                              pinned to the top-right. -->
-                        <Grid ColumnSpacing="8">
+                        <Grid ColumnSpacing="6">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="Auto"/>
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
                             <TextBlock x:Name="SelectedTermText" Grid.Column="0"
@@ -380,6 +382,28 @@
                                     AutomationProperties.Name="Read this text aloud"
                                     ToolTipService.ToolTip="Read this text aloud">
                                 <FontIcon Glyph="&#xE767;" FontSize="14"/>  <!-- speaker -->
+                            </Button>
+                            <!-- "+ Anki": send the word as a cloze card to a
+                                 running Anki (AnkiConnect add-on). Enabled once
+                                 all lookups have answered, so the card is
+                                 complete. The gear opens the Anki settings. -->
+                            <Button x:Name="AnkiButton" Grid.Column="2"
+                                    Click="AnkiButton_Click"
+                                    IsEnabled="False" VerticalAlignment="Top"
+                                    Padding="8,6"
+                                    AutomationProperties.Name="Add this word to Anki"
+                                    ToolTipService.ToolTip="Add this word to Anki (needs Anki running with AnkiConnect)">
+                                <StackPanel Orientation="Horizontal" Spacing="4">
+                                    <FontIcon Glyph="&#xE710;" FontSize="12"/>  <!-- add -->
+                                    <TextBlock Text="Anki" FontSize="13"/>
+                                </StackPanel>
+                            </Button>
+                            <Button x:Name="AnkiSettingsButton" Grid.Column="3"
+                                    Click="AnkiSettingsButton_Click"
+                                    VerticalAlignment="Top" Padding="8,6"
+                                    AutomationProperties.Name="Anki Connect settings"
+                                    ToolTipService.ToolTip="Anki Connect settings">
+                                <FontIcon Glyph="&#xE713;" FontSize="14"/>  <!-- gear -->
                             </Button>
                         </Grid>
 
@@ -513,6 +537,16 @@
             <TextBlock x:Name="StatusText" FontSize="12"
                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                        Text="Ready."/>
+
+            <!-- Hidden Bing Translator page that carries every Bing lookup
+                 (Bing rejects plain HTTP clients; see BingWebViewTransport).
+                 1×1 and fully transparent rather than Collapsed: WebView2
+                 only initializes once it is part of the rendered tree. -->
+            <WebView2 x:Name="BingWebView" Width="1" Height="1"
+                      HorizontalAlignment="Right" VerticalAlignment="Bottom"
+                      Opacity="0" IsHitTestVisible="False" IsTabStop="False"
+                      AutomationProperties.AccessibilityView="Raw"
+                      AutomationProperties.Name="Background Bing session (not interactive)"/>
         </Grid>
     </Grid>
 </Window>
