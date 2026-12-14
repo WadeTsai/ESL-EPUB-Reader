@@ -849,7 +849,7 @@ public sealed partial class MainWindow : Window
                 const body = document.body;
                 if (body && body.scrollWidth > body.clientWidth + 1) {
                     const max = body.scrollWidth - body.clientWidth;
-                    return max > 0 ? Math.min(1, Math.max(0, body.scrollLeft / max)) : 0;
+                    return max > 0 ? Math.min(1, Math.max(0, dualPos() / max)) : 0;
                 }
                 const max = document.documentElement.scrollHeight - window.innerHeight;
                 return max > 0 ? Math.min(1, Math.max(0, window.scrollY / max)) : 0;
@@ -893,13 +893,59 @@ public sealed partial class MainWindow : Window
             // content width (client width minus the body's own padding)
             // plus one column gap — that is exactly where the next column
             // pair starts in a CSS multicol overflow layout.
+            //
+            // VERTICAL books (writing-mode: vertical-rl, e.g. traditional
+            // Chinese/Japanese) are paged differently: each PAGE is a
+            // wrapped multicol ROW (column-wrap, see ApplyReaderStyleAsync),
+            // rows stack right-to-left, and the gap between them is the
+            // row-gap. The period is the same formula with row-gap.
+            function isVerticalBook() {
+                const wm = getComputedStyle(document.body).writingMode;
+                return wm.startsWith("vertical") || wm.startsWith("sideways");
+            }
             function dualPageStep() {
                 const cs = getComputedStyle(document.body);
+                const gap = isVerticalBook() ? cs.rowGap : cs.columnGap;
                 return document.body.clientWidth
                      - (parseFloat(cs.paddingLeft)  || 0)
                      - (parseFloat(cs.paddingRight) || 0)
-                     + (parseFloat(cs.columnGap)    || 0);
+                     + (parseFloat(gap) || 0);
             }
+
+            // Right-to-left progressing books (vertical-rl, or horizontal
+            // RTL) overflow to the LEFT: the body starts at scrollLeft 0 and
+            // goes NEGATIVE as the reader advances. All paging math works
+            // on a direction-free POSITION (0 = chapter start, growing
+            // toward the end); these two helpers translate.
+            function scrollSign() {
+                const cs = getComputedStyle(document.body);
+                const wm = cs.writingMode;
+                const rtl = wm === "vertical-rl" || wm === "sideways-rl" ||
+                            (wm === "horizontal-tb" && cs.direction === "rtl");
+                return rtl ? -1 : 1;
+            }
+            function dualPos() { return Math.abs(document.body.scrollLeft); }
+            function setDualPos(pos) {
+                const body = document.body;
+                const maxScroll = body.scrollWidth - body.clientWidth;
+                body.scrollLeft = scrollSign() * Math.max(0, Math.min(pos, maxScroll));
+            }
+
+            // Jump to a 0..1 chapter fraction, snapped to a whole page pair
+            // in dual-page mode. Also called by the C# host when restoring
+            // the last session's position (CoreWebView2_NavigationCompleted).
+            window.eslRestoreFraction = function (f) {
+                const body = document.body;
+                if (body && body.scrollWidth > body.clientWidth + 1) {
+                    const step = dualPageStep();
+                    const max = body.scrollWidth - body.clientWidth;
+                    setDualPos(Math.round((f * max) / step) * step);
+                    lastDualFraction = max > 0 ? dualPos() / max : 0;
+                    return;
+                }
+                const maxScroll = document.documentElement.scrollHeight - window.innerHeight;
+                window.scrollTo(0, maxScroll > 0 ? maxScroll * f : 0);
+            };
 
             // Show the NEXT (+1) or PREVIOUS (-1) page pair. The current
             // position is snapped to the nearest pair boundary first (a
@@ -911,12 +957,11 @@ public sealed partial class MainWindow : Window
                 const body = document.body;
                 const step = dualPageStep();
                 const maxScroll = body.scrollWidth - body.clientWidth;
-                const target = Math.round(body.scrollLeft / step) * step + direction * step;
-                body.scrollLeft = Math.max(0, Math.min(target, maxScroll));
+                setDualPos(Math.round(dualPos() / step) * step + direction * step);
                 // Record the position immediately (not just via the debounced
                 // scroll reporter) so a resize right after a flip restores
                 // the correct place.
-                lastDualFraction = maxScroll > 0 ? body.scrollLeft / maxScroll : 0;
+                lastDualFraction = maxScroll > 0 ? dualPos() / maxScroll : 0;
             }
 
             // ---------- viewport resize = re-align to a whole page pair ----
@@ -936,8 +981,7 @@ public sealed partial class MainWindow : Window
                 resizeTimer = setTimeout(() => {
                     const step = dualPageStep();
                     const maxScroll = body.scrollWidth - body.clientWidth;
-                    const target = Math.round((lastDualFraction * maxScroll) / step) * step;
-                    body.scrollLeft = Math.max(0, Math.min(target, maxScroll));
+                    setDualPos(Math.round((lastDualFraction * maxScroll) / step) * step);
 
                     // Force a full repaint: after a resize reflow the
                     // renderer can leave STALE column-rule strokes from the
@@ -985,13 +1029,18 @@ public sealed partial class MainWindow : Window
                 // or Shift+arrows (used to extend the text selection).
                 if (e.ctrlKey || e.altKey || e.metaKey) return;
 
-                if (e.key === "Home") { body.scrollLeft = 0; e.preventDefault(); return; }
-                if (e.key === "End")  { body.scrollLeft = body.scrollWidth; e.preventDefault(); return; }
+                if (e.key === "Home") { setDualPos(0); e.preventDefault(); return; }
+                if (e.key === "End")  { setDualPos(body.scrollWidth); e.preventDefault(); return; }
 
+                // Arrows follow the page-turn direction: in a right-to-left
+                // book (vertical-rl) the NEXT pages are to the LEFT.
+                const rtl = scrollSign() < 0;
+                const nextArrow = rtl ? "ArrowLeft"  : "ArrowRight";
+                const prevArrow = rtl ? "ArrowRight" : "ArrowLeft";
                 let direction = 0;
-                if (e.key === "PageDown" || e.key === "ArrowRight" ||
+                if (e.key === "PageDown" || e.key === nextArrow ||
                     (e.key === " " && !e.shiftKey)) direction = 1;       // next pair
-                else if (e.key === "PageUp" || e.key === "ArrowLeft" ||
+                else if (e.key === "PageUp" || e.key === prevArrow ||
                     (e.key === " " && e.shiftKey)) direction = -1;       // previous pair
                 if (direction === 0 || (e.shiftKey && e.key !== " ")) return;
 
@@ -1031,31 +1080,13 @@ public sealed partial class MainWindow : Window
             // (before any scroll event fires) re-saves the same position.
             _currentScrollFraction = fraction;
 
-            // Mirror of currentScrollFraction() in the injected script:
-            // horizontal restore in dual-page mode (SNAPPED to a whole page
-            // pair — a raw fractional offset would show sliced columns),
-            // vertical otherwise.
+            // The injected script's eslRestoreFraction mirrors
+            // currentScrollFraction(): horizontal restore in dual-page mode
+            // (SNAPPED to a whole page pair, and direction-aware for
+            // right-to-left vertical books), vertical otherwise.
             string js =
-                $$"""
-                (function () {
-                    const f = {{fraction.ToString(System.Globalization.CultureInfo.InvariantCulture)}};
-                    const body = document.body;
-                    if (body && body.scrollWidth > body.clientWidth + 1) {
-                        const cs = getComputedStyle(body);
-                        const step = body.clientWidth
-                                   - (parseFloat(cs.paddingLeft)  || 0)
-                                   - (parseFloat(cs.paddingRight) || 0)
-                                   + (parseFloat(cs.columnGap)    || 0);
-                        const max = body.scrollWidth - body.clientWidth;
-                        const target = Math.round((f * max) / step) * step;
-                        body.scrollLeft = Math.max(0, Math.min(target, max));
-                        return;
-                    }
-                    const maxScroll =
-                        document.documentElement.scrollHeight - window.innerHeight;
-                    window.scrollTo(0, maxScroll > 0 ? maxScroll * f : 0);
-                })();
-                """;
+                "window.eslRestoreFraction && window.eslRestoreFraction(" +
+                fraction.ToString(System.Globalization.CultureInfo.InvariantCulture) + ");";
             try { await ReaderWebView.CoreWebView2.ExecuteScriptAsync(js); }
             catch { /* document gone (rapid re-navigation) — harmless */ }
         }
@@ -1634,6 +1665,16 @@ public sealed partial class MainWindow : Window
             ? usableWidth
             : $"min({columnCap}em, {usableWidth})";
 
+        // CJK books: the em-based caps above are calibrated for Latin text,
+        // whose average glyph is ~0.5em (40em ≈ 70 characters per line).
+        // A Chinese/Japanese/Korean character is a full 1em square, so the
+        // same cap leaves only ~32 characters per line — a narrow strip in
+        // the middle of a wide pane. Widen the cap 1.5× for those languages
+        // (:lang matches the chapter's lang / xml:lang attribute).
+        string maxWidthCjk = columnCap == "none"
+            ? usableWidth
+            : $"min({(double.Parse(columnCap, System.Globalization.CultureInfo.InvariantCulture) * 1.5).ToString(System.Globalization.CultureInfo.InvariantCulture)}em, {usableWidth})";
+
         if (!_dualPage)
         {
             css.Append(
@@ -1643,6 +1684,9 @@ public sealed partial class MainWindow : Window
                     margin: 0 auto !important;
                     padding: 3em {{sideMargin}}em 6em {{sideMargin}}em !important;
                     box-sizing: border-box !important;
+                }
+                body:lang(zh), body:lang(ja), body:lang(ko) {
+                    max-width: {{maxWidthCjk}} !important;
                 }
                 h1, h2, h3, h4, h5, h6, hgroup, header {
                     margin-top: 2em !important;
@@ -1697,6 +1741,45 @@ public sealed partial class MainWindow : Window
                 img, svg { max-width: 100%; height: auto; }
                 """);
             css.Append('\n');
+
+            // VERTICAL BOOKS (writing-mode: vertical-rl — traditional
+            // Chinese/Japanese; the html.esl-vertical class is set by the
+            // injection script below). In a vertical multicol container the
+            // columns stack TOP-TO-BOTTOM (the inline axis), so the rules
+            // above would produce an upper and a lower "page" and leave the
+            // text overflowing off-screen. Instead each PAGE is one wrapped
+            // multicol ROW: column-height = one page's width, column-wrap
+            // starts a new row per page, and rows stack RIGHT-TO-LEFT along
+            // the block axis — two pages side by side, read right page
+            // first, flipping leftward. The column-rule cannot draw between
+            // rows, so a fixed hairline at the center marks the spine.
+            // Without column-wrap support the text still flows as one
+            // continuous horizontally-scrolling strip.
+            string pageWidthVw = (100.0 / _zoom).ToString("0.####", System.Globalization.CultureInfo.InvariantCulture);
+            css.Append(
+                $$"""
+                html.esl-vertical body {
+                    width: {{pageWidthVw}}vw !important;
+                    column-count: auto;
+                    column-rule: none;
+                }
+                @supports (column-wrap: wrap) {
+                    html.esl-vertical body {
+                        column-count: 1;
+                        column-wrap: wrap;
+                        column-height: calc(({{pageWidthVw}}vw - 2 * {{sideMargin}}em - 5em) / 2);
+                        row-gap: 5em;
+                    }
+                    html.esl-vertical body::after {
+                        content: "";
+                        position: fixed;
+                        top: 2.5em; bottom: 2.5em; left: 50%;
+                        border-left: 1px solid {{spineColor}};
+                        pointer-events: none;
+                    }
+                }
+                """);
+            css.Append('\n');
         }
 
         // NIGHT-READING MODE: when the app theme is dark, restyle the book
@@ -1727,6 +1810,13 @@ public sealed partial class MainWindow : Window
         string js =
             $$"""
             (function () {
+                // Tag vertical books (writing-mode on html or body, incl.
+                // the legacy -epub-writing-mode) for the dual-page rules.
+                if (document.body) {
+                    const wm = getComputedStyle(document.body).writingMode;
+                    document.documentElement.classList.toggle("esl-vertical",
+                        wm.startsWith("vertical") || wm.startsWith("sideways"));
+                }
                 let style = document.getElementById("esl-reader-style");
                 if (!style) {
                     style = document.createElement("style");
